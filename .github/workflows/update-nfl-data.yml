@@ -1,1 +1,92 @@
 
+name: Update NFL Data
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nfl-data-update
+  cancel-in-progress: false
+
+jobs:
+  update-data:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download and validate NFL data
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TEMP=$(mktemp -d)
+          BASE="https://github.com/nflverse/nflverse-data/releases/download"
+
+          curl -fL --retry 3 \
+            "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv" \
+            -o "$TEMP/games.csv"
+
+          curl -fL --retry 3 \
+            "$BASE/injuries/injuries_2026.csv.gz" \
+            -o "$TEMP/injuries_2026.csv.gz"
+
+          curl -fL --retry 3 \
+            "$BASE/pbp/play_by_play_2026.csv.gz" \
+            -o "$TEMP/play_by_play_2026.csv.gz"
+
+          curl -fL --retry 3 \
+            "$BASE/stats_team/stats_team_week_2026.csv.gz" \
+            -o "$TEMP/stats_team_week_2026.csv.gz"
+
+          for file in "$TEMP"/*.gz; do
+            gzip -t "$file"
+          done
+
+          python3 - "$TEMP" <<'PY'
+          import csv, gzip, sys
+          from pathlib import Path
+
+          folder = Path(sys.argv[1])
+
+          for path in folder.iterdir():
+              opener = gzip.open if path.suffix == ".gz" else open
+              with opener(path, "rt", encoding="utf-8-sig", newline="") as f:
+                  reader = csv.DictReader(f)
+                  fields = reader.fieldnames or []
+                  assert "season" in fields, f"Missing season: {path.name}"
+                  assert "week" in fields, f"Missing week: {path.name}"
+                  count = sum(
+                      1 for row in reader
+                      if row.get("season") == "2026"
+                  )
+                  assert count > 0, f"No 2026 records: {path.name}"
+                  print(f"PASS: {path.name}: {count} 2026 records")
+          PY
+
+          mkdir -p data
+          cp "$TEMP"/* data/
+          rm -rf "$TEMP"
+
+      - name: Save updated datasets
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add data/
+
+          if git diff --cached --quiet; then
+            echo "No data changes detected."
+          else
+            git commit -m "Update NFL datasets"
+            git push
+          fi
+
